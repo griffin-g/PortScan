@@ -1,7 +1,7 @@
-import sys
 import socket
-from datetime import datetime
-import re
+import sys
+from collections.abc import Iterable
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 commonPorts = [
     20, 21,    # FTP (data/control)
@@ -34,120 +34,197 @@ commonPorts = [
     8080, 8443 # HTTP-alt / HTTPS-alt
 ]
 
-#TODO: Develop more detailed notice.
+ACK_CODES = {
+    0:     ("SUCCESS", "Connection established."),
+    11:    ("EAGAIN", "Resource temporarily unavailable or try again."),
+    22:    ("EINVAL", "Invalid argument (bad address or closed socket)."),
+    101:   ("ENETUNREACH", "Network unreachable (no route to network)."),
+    103:   ("ECONNABORTED", "Connection aborted locally."),
+    104:   ("ECONNRESET", "Connection reset by peer (remote side closed connection)."),
+    110:   ("ETIMEDOUT", "Connection attempt timed out."),
+    111:   ("ECONNREFUSED", "Connection refused (port closed)."),
+    113:   ("EHOSTUNREACH", "No route to host."),
+    115:   ("EINPROGRESS", "Connection in progress (non-blocking socket)."),
+    10013: ("WSAEACCES", "Permission denied (firewall or privilege issue)."),
+    10035: ("WSAEWOULDBLOCK", "Resource temporarily unavailable (non-blocking)."),
+    10036: ("WSAEINPROGRESS", "Operation now in progress."),
+    10048: ("WSAEADDRINUSE", "Address already in use."),
+    10049: ("WSAEADDRNOTAVAIL", "Cannot assign requested address."),
+    10051: ("WSAENETUNREACH", "Network unreachable."),
+    10054: ("WSAECONNRESET", "Connection reset by peer."),
+    10060: ("WSAETIMEDOUT", "Connection attempt timed out."),
+    10061: ("WSAECONNREFUSED", "Connection refused (port closed)."),
+    10064: ("WSAEHOSTDOWN", "Host is down."),
+    10065: ("WSAEHOSTUNREACH", "No route to host (Windows)."),
+}
+
+
+def _clear_screen():
+    print("\033c", end="")
+
+
+# TODO: Develop more detailed notice.
 def consent():
-    print("WARNING: IMPORTANT NOTICE.\n\nPort scanning can be detected by the target and/or your ISP. Conducting scans without explicit authorization may " \
-    "result in violations of network use policies or be perceived as illegal activity. " \
-    "\nBefore continuing, do your research and understand the risks and responsibilities entailed. " \
-    "\nType YES to acknowledge that you understand and accept the full responsibility of running these scans.")
+    print(
+        "WARNING: IMPORTANT NOTICE.\n\nPort scanning can be detected by the target and/or your ISP. Conducting scans without explicit authorization may "
+        "result in violations of network use policies or be perceived as illegal activity. "
+        "\nBefore continuing, do your research and understand the risks and responsibilities entailed. "
+        "\nType YES to acknowledge that you understand and accept the full responsibility of running these scans."
+    )
 
     ans = input()
     val = 0
-    if (ans == "YES"):
+    if ans == "YES":
         val = 1
     return val
 
-def getParams():
-    reg = re.compile(r"(?i)^(?:([a-z0-9-]+|\*)\.)?([a-z0-9-]{1,61})\.([a-z0-9]{2,7})$")
-    valid = 0
 
-    print("Enter hostname (example.com) without Scheme (http://) or trailing slashes")
-    while (not valid):
-        hostname = input("Hostname: ")
+def getHostname() -> str:
+    print("Enter hostname (example.com)")
+    while True:
+        hostname = input("Hostname: ").strip()
+        try:
+            socket.getaddrinfo(hostname, None)
+            return hostname
+        except socket.gaierror as e:
+            print("Error:", e.strerror)
 
-        # restrictive regex. Maybe switch to socket.getaddrinfo()
-        if not re.fullmatch(reg, hostname):
-            print("Invalid Hostname. Try again.")
-        else:
-            valid = 1
-        
-    print("(1) Scan the most commonly used ports.\n" \
-    "(2) Scan a chosen range of ports.\n" \
-    "(3) Scan all logical ports.")
+
+def getPorts() -> Iterable[int]:
+    print(
+        "(1) Scan the most commonly used ports.\n"
+        "(2) Scan a chosen range of ports.\n"
+        "(3) Scan all logical ports.\n"
+    )
 
     scanType = 0
-    while (scanType != 1 and scanType != 2 and scanType != 3):
-        scanType = input("Input 1, 2, or 3: ")
-        if (scanType.isdecimal()):
-            scanType = int(scanType)
-    
-    return hostname, scanType
+    while scanType != 1 and scanType != 2 and scanType != 3:
+        userInput = input("Input 1, 2, or 3: ")
+        if userInput.isdecimal():
+            scanType = int(userInput)
 
-def getRange():
-    print("Input the minimum (>= 0) and maximum (<= 65535) port values to be scanned: ")
-    minPort = -1
-    maxPort = 65536
-    while (minPort < 0):
-        minPort = input("Min: ")
-        if (minPort.isdecimal()):
-            minPort = int(minPort)
-        else:
-            print("Please input a valid integer value.")
-    
-    while (maxPort > 65535 and maxPort < minPort):
-        maxPort = input("Max: ")
-        if (maxPort.isdecimal()):
-            maxPort = int(maxPort)
-        else:
-            print("Please input a valid integer value.")
-    if (minPort > maxPort):
-        print("Error: Minimum value set is greater than maximum value.")
-        sys.exit()
-    return minPort, maxPort
+    match scanType:
+        case 1:
+            return commonPorts
 
-#TODO: Threaded scanning
-#TODO: Process using port. 
-#TODO: Update user on scan progress 
-def scan(hostname, scanType, minPort, maxPort):
+        case 2:
+            print(
+                "Input the minimum (>= 0) and maximum (<= 65535) port values to be scanned: "
+            )
+            minPort = -1
+            maxPort = 65536
+            while minPort < 0:
+                userInput = input("Min: ")
+                if userInput.isdecimal():
+                    minPort = int(userInput)
+                else:
+                    print("Please input a valid integer value.")
+
+            while maxPort > 65535 and maxPort < minPort:
+                userInput = input("Max: ")
+                if userInput.isdecimal():
+                    maxPort = int(userInput)
+                else:
+                    print("Please input a valid integer value.")
+
+            return range(minPort, maxPort + 1)
+
+        case 3:
+            return range(0, 65536)
+
+    raise Exception(f"Option {scanType} doesn't exist")
+
+
+# TODO: Process using port.
+def scanPorts(hostname: str, ports: Iterable[int]) -> list[tuple[str, int, int]]:
+
+    def scanPort(ip: str, port: int) -> tuple[str, int, int]:
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        ack = s.connect_ex((ip, port))
+        s.close()
+        return (ip, port, ack)
+
+    def loading_bar(completed: int, total: int, length: int = 40):
+        percent = completed / total
+        filled = int(length * percent)
+        bar = "█" * filled + "░" * (length - filled)
+
+        # Colors based on progress
+        if percent < 0.5:
+            color = "\033[93m"  # yellow
+        elif percent < 1:
+            color = "\033[94m"  # blue
+        else:
+            color = "\033[92m"  # green
+
+        # Spinner animation frames
+        spinner = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+        spin_char = spinner[completed % len(spinner)]
+
+        sys.stdout.write(
+            f"\r{color}{spin_char} |{bar}| {percent*100:6.2f}% ({completed}/{total})\033[0m"
+        )
+        sys.stdout.flush()
 
     print(f"Scanning {hostname} ...")
-    target = socket.gethostbyname(hostname)
-    
     try:
-        match scanType:
-            case 1:
+        addr_info = socket.getaddrinfo(hostname, None)
+    except socket.gaierror as e:
+        print("Error:", e.strerror)
+        sys.exit(1)
 
-                for port in commonPorts:
-                    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                    socket.setdefaulttimeout(1)
-                    ack = s.connect_ex((target, port))
-                    if ack == 0:
-                        print(f"Port {port} is open")
-                    s.close()
-            case 2:
-                for port in range(minPort, maxPort + 1):
-                    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    ips = {s[4][0] for s in addr_info}
+    print(f"IPs associated with {hostname}: {ips}")
 
-                    ack = s.connect_ex((target, port))
-                    if ack == 0:
-                        print(f"Port {port} is open")
-                    s.close()
-                
-            case 3:
-                for port in range(0, 65536):
-                    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                    socket.setdefaulttimeout(1)
+    portCodes = []
+    with ThreadPoolExecutor() as executor:
+        futures = []
+        for port in ports:
+            for ip in ips:
+                futures.append(executor.submit(scanPort, str(ip), port))
 
-                    ack = s.connect_ex((target, port))
-                    if ack == 0:
-                        print(f"Port {port} is open")
-                    s.close()
+        completed = 0
+        for future in as_completed(futures):
+            portCodes.append(future.result())
+            completed += 1
+            loading_bar(completed, len(futures))
+    return portCodes
 
-    except KeyboardInterrupt:
-        print("\n\nKeyboard Interrupt! Exiting.")
-        sys.exit()
-    except socket.gaierror:
-        print("\n\nHostname is invalid.")
-        sys.exit()
-    except socket.error:
-        print("\n\nSocket error.")
-        sys.exit()
+
+def displayPortCodes(portCodes: list[tuple[str, int, int]]) -> None:
+    portCodes.sort(key=lambda x: (x[0], x[1]))
+    for ip, port, ackCode in portCodes:
+        symbolic, desc = ACK_CODES.get(ackCode, ("UNKNOWN", "Unknown error."))
+
+        if ackCode == 0:
+            color = "\033[1;32m"  # Green = Success
+            icon = "✔"
+        elif ackCode in (111, 10061, 104, 10054):
+            color = "\033[1;31m"  # Red = Refused/Reset
+            icon = "✖"
+        elif ackCode in (110, 10060):
+            color = "\033[1;33m"  # Yellow = Timeout
+            icon = "⏳"
+        elif ackCode in (113, 101, 10065):
+            color = "\033[1;35m"  # Magenta = Unreachable
+            icon = "🚫"
+        else:
+            color = "\033[1;34m"  # Blue = Other/Unknown
+            icon = "ℹ"
+
+        print(f"{color}{icon} {ip}:{port:<5} | {symbolic} → {desc}\033[0m")
+
 
 if __name__ == "__main__":
     if consent():
-        hostname, scanType = getParams()
-        if (scanType == 2):
-            minPort, maxPort = getRange()
-        scan(hostname, scanType, minPort = 0, maxPort = 65535)
+        _clear_screen()
+        hostname = getHostname()
+        ports = getPorts()
+
+        _clear_screen()
+        portCodes = scanPorts(hostname, ports)
+        print()  # Separates loading bar from results
+        displayPortCodes(portCodes)
+
     else:
         print("Exiting now.")
